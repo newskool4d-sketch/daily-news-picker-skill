@@ -207,9 +207,10 @@ def _collector_check(domain: str, status: object, evidence: object) -> str | Non
     fetched, matched = evidence.get("fetched_count"), evidence.get("matched_count")
     # 100건 상한 도달은 검색이 완료돼 해당 매체 기사가 확인된 상태다(창 초반 누락은 네이버 보강 몫).
     # 2026-11-24·26 실측: 상한만으로 failed 처리돼 공개가 막혔다.
+    # 2026-12-01 실측: 100건이 모두 창 이전 기사(matched 0)여도 같은 이유로 막혀 checked_empty로 인정한다.
     if (evidence.get("error") == "100건 상한 도달" and type(fetched) is int
-            and type(matched) is int and 0 < matched <= fetched):
-        return "checked_found"
+            and type(matched) is int and 0 <= matched <= fetched):
+        return "checked_found" if matched else "checked_empty"
     if status == "failed" or evidence.get("error"):
         return "failed"
     if type(fetched) is not int or type(matched) is not int or not 0 <= matched <= fetched:

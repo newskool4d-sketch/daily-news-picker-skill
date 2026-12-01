@@ -243,6 +243,30 @@ class PromoteVerifiedCandidatesTest(unittest.TestCase):
         self.assertEqual(audit["source_check_evidence"][capped]["source"], "collector")
         self.assertEqual(audit["summary"]["failed_domains"], [timeout])
 
+    def test_capped_collector_check_without_matches_counts_as_empty(self):
+        # 2026-12-01 실측: thekorea.kr 100건이 모두 창 이전 기사라 matched 0 → failed로 공개가 막혔다.
+        domains = PROMOTER.read_coverage_domains(ROSTER)
+        automatic = {d: "checked_empty" for d in domains}
+        details = {
+            d: {"engine": "google-news-rss", "query": f"site:{d} 인천교육청",
+                "range_operator": "after:2026-11-29 before:2026-12-01",
+                "fetched_count": 0, "matched_count": 0, "error": None} for d in domains
+        }
+        capped, mixed = domains[:2]
+        automatic[capped] = automatic[mixed] = "failed"
+        details[capped].update(fetched_count=100, matched_count=0, error="100건 상한 도달")
+        details[mixed].update(fetched_count=100, matched_count=0,
+                              error="100건 상한 도달, 기간 안 타 매체 결과만 반환됨")
+        self.payload.update(source_checks=automatic, source_check_evidence=details)
+        self.raw.write_text(json.dumps(self.payload), encoding="utf-8")
+        checks = {capped: "failed", mixed: "failed"}
+        source = report(PROMOTER.NO_ARTICLES, marker(VERIFIED, []), marker(CHECKS, checks))
+        self.assertEqual(self.invoke(source, with_roster=True), (0, ""))
+        audit = self.json_at(self.audit)
+        self.assertEqual(audit["source_checks"][capped], "checked_empty")
+        self.assertEqual(audit["source_check_evidence"][capped]["source"], "collector")
+        self.assertEqual(audit["summary"]["failed_domains"], [mixed])
+
     def test_verified_collector_checks_and_report_complement_each_other(self):
         domains = PROMOTER.read_coverage_domains(ROSTER)
         automatic = {d: "checked_empty" for d in domains}

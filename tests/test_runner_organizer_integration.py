@@ -21,7 +21,7 @@ class OrganizerPublicationTest(unittest.TestCase):
             root = Path(directory)
             fixture = OfflineRunner(root)
             organizer = fixture.skill.parent / "edu-news-organizer"
-            for name in ("newsdb.py", "publish_site.py", "digest_html.py", "incheon_logo.txt",
+            for name in ("newsdb.py", "publish_site.py", "digest_html.py", "public_design.py", "incheon_logo.txt",
                          "incheon_masttitle.txt", "incheon_slogan.txt"):
                 shutil.copyfile(ORGANIZER / "scripts" / name, organizer / "scripts" / name)
             (organizer / "references").mkdir()
