@@ -152,6 +152,7 @@ class PromoteVerifiedCandidatesTest(unittest.TestCase):
         self.assertEqual(self.json_at(self.audit)["summary"]["title_matched_urls"], [real])
 
     def test_unrestored_candidate_requires_same_domain_and_title(self):
+        # 도메인·제목이 다르면 미복원 후보와 잇지 않는다. 기사는 풀 밖 기사로 보고서에 남고 후보는 승격되지 않는다.
         real = "https://www.press.example/news/articleView.html?idxno=1"
         for domain, title in [("www.other.example", "교육청 지침 기사"), ("www.press.example", "다른 제목 기사")]:
             with self.subTest(domain=domain, title=title):
@@ -160,7 +161,52 @@ class PromoteVerifiedCandidatesTest(unittest.TestCase):
                     "google_url": "https://news.google.com/rss/articles/CBMiABC", "original_url": ""}]}
                 self.raw.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                 body = f"■ 교육청 지침 기사 - 매체\n{real}"
-                self.assert_failure(report(body, marker(VERIFIED, [evidence(real)])))
+                self.assertEqual(self.invoke(report(body, marker(VERIFIED, [evidence(real)]))), (0, ""))
+                unmatched = self.json_at(self.output)["articles"][2]
+                self.assertEqual(unmatched["original_url"], "")
+                self.assertFalse(unmatched["publication_eligible"])
+                summary = self.json_at(self.audit)["summary"]
+                self.assertEqual(summary["title_matched_urls"], [])
+                self.assertEqual(summary["ignored"], [{"url": real, "reason": "out_of_pool"}])
+                self.assertIn(real, self.briefing.read_text(encoding="utf-8"))
+
+    def test_scheme_and_host_prefix_differences_match_one_candidate(self):
+        # 2026-12-04 실측: 풀은 http, 보고서는 https로 적힌 기사 1건 때문에 승격 전체가 중단됐다.
+        pool_url = "http://www.press.example/news/articleView.html?idxno=7"
+        report_url = "https://press.example/news/articleView.html?idxno=7"
+        marker_url = "https://m.press.example/news/articleView.html?idxno=7"
+        self.payload["articles"].append({"title": "교육청 기사", "original_url": pool_url})
+        self.raw.write_text(json.dumps(self.payload, ensure_ascii=False), encoding="utf-8")
+        body = f"■ 교육청 기사 - 매체\n{report_url}"
+        self.assertEqual(self.invoke(report(body, marker(VERIFIED, [evidence(marker_url)]))), (0, ""))
+        promoted = self.json_at(self.output)["articles"][2]
+        self.assertEqual(promoted["original_url"], pool_url)
+        self.assertTrue(promoted["publication_eligible"])
+        summary = self.json_at(self.audit)["summary"]
+        self.assertEqual(summary["promoted_urls"], [report_url])
+        self.assertEqual(summary["ignored"], [])
+        self.assertIn(report_url, self.briefing.read_text(encoding="utf-8"))
+        # 표식이 없으면 같은 대조 기준으로 선정 후보를 찾아 보고서에서 뺀다.
+        self.assertEqual(self.invoke(report(body, marker(VERIFIED, []))), (0, ""))
+        self.assertEqual(self.json_at(self.audit)["summary"]["unverified_dropped_urls"], [report_url])
+        self.assertNotIn(report_url, self.briefing.read_text(encoding="utf-8"))
+
+    def test_marker_outside_main_list_or_pool_is_recorded_not_fatal(self):
+        # 2026-12-04 실측: 표식 25건 중 1건이 풀과 어긋나 보고서 전체가 FAILED 됐다.
+        body = f"{self.main_article}\n\n■ 별도 취재 - 매체\n{EXTERNAL}"
+        entries = [evidence(), evidence(REFERENCE), evidence(EXTERNAL)]
+        self.assertEqual(self.invoke(report(body, marker(VERIFIED, entries))), (0, ""))
+        first, second = self.json_at(self.output)["articles"]
+        self.assertTrue(first["publication_eligible"])
+        self.assertFalse(second["publication_eligible"])
+        summary = self.json_at(self.audit)["summary"]
+        self.assertEqual(summary["promoted_urls"], [SELECTED])
+        self.assertEqual(summary["selected_count"], 2)
+        self.assertEqual(summary["ignored"], [{"url": REFERENCE, "reason": "not_selected"},
+                                              {"url": EXTERNAL, "reason": "out_of_pool"}])
+        briefing = self.briefing.read_text(encoding="utf-8")
+        self.assertIn(EXTERNAL, briefing)
+        self.assertNotIn(REFERENCE, briefing)
 
     def test_text_between_markers_moves_above_markers(self):
         source = report(self.main_article, marker(CHECKS, {}) + "\n## 검증 메모\n\n- 메모 내용\n\n"
@@ -178,8 +224,8 @@ class PromoteVerifiedCandidatesTest(unittest.TestCase):
             with self.subTest(block=block):
                 self.assert_failure(report(PROMOTER.NO_ARTICLES, block))
 
-    def test_rejects_missing_extra_duplicate_or_unsupported_evidence(self):
-        for entries in [[evidence(REFERENCE)], [evidence(EXTERNAL)], [evidence()] * 2,
+    def test_rejects_duplicate_or_unsupported_evidence(self):
+        for entries in [[evidence()] * 2,
                         [dict(evidence(), verified=False)],
                         [dict(evidence(), publication_eligible=1)],
                         [dict(evidence(), verification_basis="관련 있음")],
@@ -190,7 +236,15 @@ class PromoteVerifiedCandidatesTest(unittest.TestCase):
 
     def test_non_main_or_unattached_urls_cannot_be_promoted(self):
         body = f"{self.main_article}\n\n{REFERENCE}\n\n### 제외 또는 참고\n■ 제외 - 매체\n{REFERENCE}"
-        self.assert_failure(report(body, marker(VERIFIED, [evidence(), evidence(REFERENCE)])))
+        source = report(body, marker(VERIFIED, [evidence(), evidence(REFERENCE)]))
+        self.assertEqual(self.invoke(source), (0, ""))
+        first, second = self.json_at(self.output)["articles"]
+        self.assertTrue(first["publication_eligible"])
+        self.assertFalse(second["publication_eligible"])
+        summary = self.json_at(self.audit)["summary"]
+        self.assertEqual(summary["promoted_urls"], [SELECTED])
+        self.assertEqual(summary["ignored"], [{"url": REFERENCE, "reason": "not_selected"}])
+        self.assertNotIn(REFERENCE, self.briefing.read_text(encoding="utf-8"))
 
     def test_article_must_have_raw_immediately_following_url(self):
         for bad in [f"[기사]({SELECTED})", f"\n{SELECTED}", "https://", "http://example.com:a/b",

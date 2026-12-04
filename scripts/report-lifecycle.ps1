@@ -180,7 +180,15 @@ function Get-CandidatePoolInstructions([string]$EngineWorkDir) {
     $collectorPath = Join-Path $PSScriptRoot "collect_news_rss.py"
     $collectorUsed = $false
     $collectorCount = 0
-    if (Test-Path $collectorPath) {
+    if (Test-NonEmptyFile $persistedCollectedJsonPath) {
+        # Invoke-DailyReport가 남겨 둔 이전 시도의 완전한 풀. 마감 몇 시간 뒤 다시 수집하면 Google 결과가
+        # 달라져(2026-12-04 실측: 아침 선정 24건 중 4건이 저녁 재수집 풀에 없음) 같은 날 결과가 흔들린다.
+        Copy-Item -LiteralPath $persistedCollectedJsonPath -Destination $collectedJsonPath -Force
+        $pool = Get-Content -LiteralPath $persistedCollectedJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $collectorUsed = $true
+        $collectorCount = $pool.article_count
+        Write-RunLog -Path $logPath -Message ("이전 시도의 후보 풀 재사용: {0}건 (수집 시각 {1})" -f $pool.article_count, $pool.collected_at)
+    } elseif (Test-Path $collectorPath) {
         Write-RunLog -Path $logPath -Message "1차 수집기 실행: Google News RSS(+네이버 보강)"
         $collectorStdout = Join-Path $reportDir "collector.stdout.log"
         $collectorStderr = Join-Path $reportDir "collector.stderr.log"
@@ -188,7 +196,9 @@ function Get-CandidatePoolInstructions([string]$EngineWorkDir) {
         $env:PYTHONIOENCODING = "utf-8"
         try {
             $rosterPath = Join-Path (Split-Path $PSScriptRoot) "references/media-sources.md"
-            $collectorArgs = @($collectorPath, "--coverage-roster", $rosterPath, "--start", $windowStartDisplay, "--end", $windowEndDisplay, "--out-dir", $engineWorkDir)
+            # 강제 종료되면 결과를 모두 잃으므로 수집기가 제한 시간의 80%에서 스스로 마무리하게 한다.
+            $collectorArgs = @($collectorPath, "--coverage-roster", $rosterPath, "--start", $windowStartDisplay, "--end", $windowEndDisplay, "--out-dir", $engineWorkDir,
+                "--time-budget", [int]($CollectorTimeoutSeconds * 0.8))
             $quotedCollectorArgs = $collectorArgs | ForEach-Object {
                 if ($_ -match '\s|"') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
             }
@@ -289,7 +299,20 @@ function Invoke-DailyReport([string]$EngineWorkDir, [switch]$LocalOnly) {
             try {
                 [IO.File]::WriteAllText($refreshPending, $windowEndDisplay, $script:Utf8NoBom)
                 [IO.Directory]::CreateDirectory($stageDir) | Out-Null
+                # 같은 점검 창에서 앞선 시도가 남긴 풀이 완전하면(수집기의 complete) 다시 수집하지 않는다. -Force는 새로 수집한다.
+                $reusePool = $false
+                $previousPool = Join-Path $stageDir 'collected_articles.json'
+                if (-not $Force -and (Test-NonEmptyFile $previousPool)) {
+                    try {
+                        $saved = Get-Content -LiteralPath $previousPool -Raw -Encoding UTF8 | ConvertFrom-Json
+                        $reusePool = $saved.complete -eq $true -and $saved.window_start -eq $windowStartDisplay -and
+                            $saved.window_end -eq $windowEndDisplay -and $saved.article_count -ge 1 -and
+                            $saved.article_count -eq @($saved.articles).Count
+                    } catch {
+                    }
+                }
                 foreach ($name in $reportFiles + @('empty-pool.json', 'report-state.json')) {
+                    if ($reusePool -and $name -eq 'collected_articles.json') { continue }
                     [IO.File]::Delete((Join-Path $stageDir $name))
                 }
                 foreach ($name in @('last-message.md', 'collected_articles.json')) {
@@ -320,6 +343,16 @@ function Invoke-DailyReport([string]$EngineWorkDir, [switch]$LocalOnly) {
                 }
                 Convert-MarkdownToHtmlDocument -MarkdownPath $markdownPath -HtmlPath $htmlPath -Title $folderName
                 $audit = Get-Content -LiteralPath (Join-Path $stageDir 'verification-manifest.json') -Raw -Encoding utf8 | ConvertFrom-Json
+                # 수집 후보 풀 없이 모델 검색만으로 기사를 실은 보고서는 풀 대조와 수집기 매체 점검 근거가 없다
+                # (2026-12-04 실측: 24건이 대조 없이 DB·공개 사이트에 반영됨). 초안만 남기고 하류에 반영하지 않는다.
+                if ([int]$audit.summary.candidate_count -eq 0 -and [int]$audit.summary.selected_count -gt 0) {
+                    foreach ($pair in @(@($markdownPath,'미검증 초안.md'), @($htmlPath,'미검증 초안.html'),
+                        @((Join-Path $stageDir 'verification-manifest.json'),'미검증 초안 점검기록.json'))) {
+                        [IO.File]::Copy($pair[0], (Join-Path $reportDir $pair[1]), $true)
+                    }
+                    Write-RunLog -Path $logPath -Message 'STATUS: PARTIAL [FALLBACK]'
+                    throw '수집 후보 풀 없이 작성된 보고서입니다. 날짜 폴더의 미검증 초안을 확인하고 수집이 가능해지면 다시 실행하세요.'
+                }
                 if ($audit.summary.coverage_complete -ne $true -or $audit.summary.report_incomplete) {
                     foreach ($pair in @(@($markdownPath,'수집 미완료.md'), @($htmlPath,'수집 미완료.html'),
                         @((Join-Path $stageDir 'verification-manifest.json'),'수집 미완료 점검기록.json'))) {

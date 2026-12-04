@@ -271,6 +271,52 @@ class RunnerLifecycleCases:
                 self.assertEqual(good_steps, fixture.steps())
         self.assertTrue((fixture.report_dir / "수집 미완료.md").is_file())
 
+    def test_fallback_report_listing_articles_without_a_pool_stays_a_local_draft(self):
+        # 2026-12-04 실측: 수집기 시간 초과 뒤 모델 검색만으로 쓴 24건이 풀 대조 없이 DB·공개 사이트에 반영됐다.
+        fixture = self.fixture
+        self.run_entry(success=False, DNP_FAIL="collect")
+        self.assertEqual(["collect", "model"], fixture.steps())
+        self.assertIn("STATUS: PARTIAL [FALLBACK]", (fixture.report_dir / "run.log").read_text(encoding="utf-8"))
+        self.assertIn(SELECTED, (fixture.report_dir / "미검증 초안.md").read_text(encoding="utf-8"))
+        self.assertTrue((fixture.report_dir / "미검증 초안.html").is_file())
+        for name in (TITLE + ".md", "selected-briefing.md", "report-state.json"):
+            self.assertFalse((fixture.report_dir / name).exists(), name)
+        self.run_entry()
+        self.assertEqual(["collect", "model", "collect", "model", "briefing", "json", "group", "digest", "site"],
+                         fixture.steps())
+        self.assertIn(SELECTED, (fixture.report_dir / (TITLE + ".md")).read_text(encoding="utf-8"))
+
+    def test_rerun_reuses_a_complete_pool_and_force_collects_again(self):
+        # 2026-12-04 실측: 마감 10시간 뒤 다시 수집하니 아침 선정 24건 중 4건이 풀에 없었다.
+        fixture = self.fixture
+        pool_path = fixture.root / "pool.json"
+        pool = json.loads(pool_path.read_text(encoding="utf-8"))
+        pool_path.write_text(json.dumps({**pool, "complete": True, "collected_at": DATE + " 09:05"}), encoding="utf-8")
+        fixture.write_report(incomplete=True)
+        self.run_entry(success=False)
+        self.assertEqual(["collect", "model"], fixture.steps())
+
+        fixture.write_report()
+        self.run_entry()
+        self.assertEqual(["collect", "model", "model", "briefing", "json", "group", "digest", "site"], fixture.steps())
+        self.assertIn(f"이전 시도의 후보 풀 재사용: 2건 (수집 시각 {DATE} 09:05)",
+                      (fixture.report_dir / "run.log").read_text(encoding="utf-8"))
+        self.assertEqual(pool_path.read_bytes(), (fixture.report_dir / "collected_articles.json").read_bytes())
+        by_url = {row["original_url"]: row["publication_eligible"] for row in fixture.calls()[4]["payload"]["articles"]}
+        self.assertEqual({SELECTED: True, EXCLUDED: False}, by_url)
+
+        self.run_entry("-Force")
+        self.assertEqual(["collect", "model"], fixture.steps()[8:10])
+
+    def test_rerun_collects_again_when_the_previous_pool_was_not_complete(self):
+        fixture = self.fixture  # 기본 풀에는 complete 표시가 없다(요청 제한·시간 초과·검색 실패가 있던 수집과 같다)
+        fixture.write_report(incomplete=True)
+        self.run_entry(success=False)
+        fixture.write_report()
+        self.run_entry()
+        self.assertEqual(["collect", "model", "collect", "model", "briefing", "json", "group", "digest", "site"],
+                         fixture.steps())
+
     def test_zero_fallback_requires_coverage_and_ingests_a_dated_empty_snapshot(self):
         fixture = self.fixture
         fixture.write_report(empty=True, incomplete=True)

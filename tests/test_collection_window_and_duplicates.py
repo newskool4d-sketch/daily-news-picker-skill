@@ -37,6 +37,7 @@ class CollectionWindowTests(unittest.TestCase):
             saved = json.loads((Path(tmp) / "collected_articles.json").read_text(encoding="utf-8"))
             self.assertEqual("2026-12-31 09:00", saved["window_start"])
             self.assertEqual("2027-01-04 09:00", saved["window_end"])
+            self.assertIs(True, saved["complete"])  # 실패·요청 제한·시간 초과가 없는 수집
 
     def test_explicit_boundaries_preserve_time_and_skip_calendar(self):
         with mock.patch.object(NEWS, "korean_public_holidays") as calendar:
@@ -135,16 +136,18 @@ class DuplicateCandidateTests(unittest.TestCase):
 
 class SourceDomainCollectionTests(unittest.TestCase):
     def test_roster_cli_queries_each_domain_once_and_records_only_observed_results(self):
-        def item(domain, identifier, published="Thu, 16 Jul 2026 03:00:00 GMT"):
+        def item(domain, identifier, published="Thu, 16 Jul 2026 03:00:00 GMT", title="인천 학교 기사"):
             return {
-                "source_url": "https://" + domain, "source_name": "매체", "title": "기사",
+                "source_url": "https://" + domain, "source_name": "매체", "title": title,
                 "link": f"https://news.google.com/articles/{identifier}", "pubdate": published,
             }
 
         shared = item("www.incheonin.com", "shared")
         responses = {
             "기관명": [shared],
-            "site:incheonin.com 인천교육청": [shared, item("incheonin.com", "alias"), item("incheonin.com", "new")],
+            # 매체 검색으로만 잡힌 기사 중 교육 신호가 없는 제목(noise)은 점검 건수에만 세고 풀에는 넣지 않는다.
+            "site:incheonin.com 인천교육청": [shared, item("incheonin.com", "alias"), item("incheonin.com", "new"),
+                                           item("incheonin.com", "noise", title="지역 경제 소식")],
             "site:incheontoday.com 인천교육청": [item("incheontoday.com", "old", "Wed, 15 Jul 2026 03:00:00 GMT")],
             "site:incheonilbo.com 인천교육청": OSError("offline"),
             "site:kyeongin.com 인천교육청": [item("kyeongin.com", "capped")] * 100,
@@ -188,6 +191,7 @@ class SourceDomainCollectionTests(unittest.TestCase):
         for domain in ("incheonilbo.com", "kyeonggi.com", "kihoilbo.co.kr"):
             self.assertEqual("failed", checks[domain])
             self.assertTrue(result["source_check_evidence"][domain]["error"])
+        self.assertIs(False, result["complete"])  # 실패한 매체 검색이 있는 풀은 재실행 때 다시 수집한다
         # 2026-12-04 실측: 상한 도달을 failed로 적어 모델이 "수집 미완료"를 쓰고 공개가 막혔다.
         # 승격기(_collector_check)와 같은 기준으로 완료된 검색으로 기록하고, 상한 사실은 근거에 남긴다.
         self.assertEqual("checked_found", checks["kyeongin.com"])
@@ -196,8 +200,9 @@ class SourceDomainCollectionTests(unittest.TestCase):
         self.assertEqual("google-news-rss", found["engine"])
         self.assertEqual("site:incheonin.com 인천교육청", found["query"])
         self.assertEqual(rss.call_args_list[0].args[1], found["range_operator"])
-        self.assertEqual(3, found["fetched_count"])
-        self.assertEqual(3, found["matched_count"])
+        self.assertEqual(4, found["fetched_count"])
+        self.assertEqual(4, found["matched_count"])
+        self.assertEqual(1, found["title_filtered_count"])
         self.assertIsNone(found["error"])
         candidates = {row["original_url"]: row for row in result["articles"]}
         self.assertEqual(3, result["article_count"])

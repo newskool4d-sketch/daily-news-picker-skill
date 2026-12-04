@@ -6,6 +6,8 @@
 - batchexecute 원문 URL 복원 107/107 성공
 - 네이버 뉴스 API 인증·조회 작동 확인 — 정밀도가 낮아(형태소 분리 매칭) 주 엔진이 아닌
   100건 상한 도달·수집 실패 쿼리의 보강 엔진으로만 사용. originallink가 원문 URL이라 복원 불필요.
+- 2026-12-04 실측: 1회 실행에 Google 요청 약 3,000~3,500회(후보 전체 복원)를 24병렬로 보내
+  HTTP 429가 반복됐다(재실행 시 복원 0건). 요청 간격·429 대기·복원 대상 한정·매체 검색 제목 필터로 줄인다.
 
 역할: 점검 창 내 후보 기사를 결정론적으로 수집해 JSON으로 저장한다.
 선별·랭킹·요약은 기존 스킬 프롬프트(에이전트)가 수행한다.
@@ -17,6 +19,7 @@
     python collect_news_rss.py --out-dir <폴더>       # 기본: 현재 폴더
     python collect_news_rss.py --coverage-roster references/media-sources.md
     python collect_news_rss.py --no-resolve          # 원문 URL 복원 생략(빠른 확인용)
+    python collect_news_rss.py --time-budget 480     # 480초를 넘기면 남은 요청을 생략하고 저장(러너가 지정)
     python collect_news_rss.py --self-test           # 순수 함수 자체 테스트
 """
 import argparse
@@ -24,9 +27,12 @@ import http.client
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -40,8 +46,17 @@ sys.stdout.reconfigure(encoding="utf-8")
 KST = timezone(timedelta(hours=9))
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 RESOLVE_TIMEOUT_SECONDS = 8
-RESOLVE_MAX_WORKERS = 24
+RESOLVE_MAX_WORKERS = 6
 RESOLVE_RETRY_DELAY_SECONDS = 0.5
+# news.google.com 요청 제한(2026-12-04 실측 근거는 모듈 설명 참조).
+GOOGLE_MIN_INTERVAL_SECONDS = 0.2      # 모든 작업자를 합쳐 초당 5회 이하
+GOOGLE_RETRY_STATUSES = (429, 503)
+GOOGLE_BACKOFF_SECONDS = (2, 5)        # Retry-After가 없을 때의 재시도 대기(요청당 최대 3회 시도)
+GOOGLE_RETRY_AFTER_CAP_SECONDS = 30    # 이보다 긴 대기를 요구하면 이번 실행에서는 기다리지 않는다
+GOOGLE_BACKOFF_BUDGET_SECONDS = 120    # 실행 전체의 429 대기 합계 상한(수집기 시간 제한 보호)
+# 2026-10~11 실측(7일): 예약 실행 직후 6~8초 만에 49개 검색이 모두 getaddrinfo 실패로 끝났고 몇 분 뒤에는 정상이었다.
+NETWORK_WAIT_BUDGET_SECONDS = 180      # 실행 전체에서 DNS 복구를 기다리는 합계 상한
+NETWORK_RETRY_INTERVAL_SECONDS = 5
 SOURCE_CHECK_WORKERS = 6
 HOLIDAY_CACHE_DIR = Path.home() / ".codex" / "skills" / "daily-news-picker" / "cache"
 
@@ -100,6 +115,7 @@ LOCALITY_QUERIES = [
     for subject in ("학교", "학생")
 ]
 QUERIES = CORE_QUERIES + AREA_QUERIES + LOCALITY_QUERIES
+CORE_QUERY_LABELS = {label for label, _ in CORE_QUERIES}
 
 INCHEON_OFFICE_MARKERS = (
     "인천광역시교육청", "인천시교육청", "인천교육청", "인천교육감", "도성훈",
@@ -149,6 +165,123 @@ EXCLUDED_DOMAINS = {
 
 TRACKING_PARAMS = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "ref", "source", "fbclid",
                    "wlog_tag3", "outurl", "influxdiv"}  # 뒤 3개: 네이버 유입 추적 (실측 2026-07-17)
+
+
+# ---------- Google 요청 제한 ----------
+
+class GoogleThrottle:
+    """news.google.com 요청의 전역 간격과 429 대기 예산을 관리한다(스레드 안전)."""
+
+    def __init__(self, interval, budget):
+        self._lock = threading.Lock()
+        self._next = 0.0
+        self.interval = interval
+        self.budget = budget
+        self.blocked = False  # 대기 예산 소진 또는 긴 Retry-After — 남은 복원을 중단하는 신호
+
+    def wait_turn(self):
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next)
+            self._next = start + self.interval
+        if start > now:
+            time.sleep(start - now)
+
+    def backoff(self, seconds):
+        """대기 예산이 남으면 모든 작업자의 다음 요청을 그만큼 미루고 True, 아니면 차단 상태로 표시하고 False.
+
+        실제 대기는 재시도 직전의 wait_turn이 수행한다.
+        """
+        with self._lock:
+            if self.blocked or seconds > min(self.budget, GOOGLE_RETRY_AFTER_CAP_SECONDS):
+                self.blocked = True
+                return False
+            self.budget -= seconds
+            self._next = max(self._next, time.monotonic() + seconds)
+        return True
+
+
+GOOGLE_THROTTLE = GoogleThrottle(GOOGLE_MIN_INTERVAL_SECONDS, GOOGLE_BACKOFF_BUDGET_SECONDS)
+
+
+def retry_delay(retry_after, default):
+    """Retry-After가 초 단위 숫자면 그 값(기본 대기 이상)을, 없거나 날짜 형식이면 기본 대기를 쓴다."""
+    try:
+        return max(float(retry_after), default)
+    except (TypeError, ValueError):
+        return default
+
+
+class TimeBudget:
+    """수집기 전체의 시간 예산. 넘기면 남은 요청을 보내지 않고 그때까지 모은 후보를 저장한다.
+
+    러너는 제한 시간(기본 600초)을 넘긴 수집기를 강제 종료하고 결과를 모두 버린다.
+    """
+
+    def __init__(self):
+        self.deadline = None  # time.monotonic() 기준. None이면 제한 없음
+        self.skipped = False  # 예산 때문에 생략한 요청이 있는지
+
+    def start(self, seconds):
+        self.deadline = time.monotonic() + seconds
+
+    def exceeded(self):
+        """요청을 보내기 직전에만 호출한다(True면 그 요청을 생략한 것으로 기록)."""
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.skipped = True
+            return True
+        return False
+
+
+TIME_BUDGET = TimeBudget()
+
+
+class NetworkGate:
+    """DNS 조회가 실패하면 풀릴 때까지 기다린다(실행 전체 합계 상한 안에서)."""
+
+    def __init__(self, budget):
+        self._lock = threading.Lock()
+        self.budget = budget
+
+    def wait(self, host):
+        with self._lock:  # 한 작업자가 기다리는 동안 다른 작업자는 요청을 보내지 않는다
+            while True:
+                try:
+                    socket.getaddrinfo(host, 443)
+                    return True
+                except OSError:
+                    if self.budget <= 0 or TIME_BUDGET.exceeded():
+                        return False
+                    time.sleep(NETWORK_RETRY_INTERVAL_SECONDS)
+                    self.budget -= NETWORK_RETRY_INTERVAL_SECONDS
+
+
+NETWORK = NetworkGate(NETWORK_WAIT_BUDGET_SECONDS)
+
+
+def google_urlopen(request, timeout):
+    """전역 요청 간격을 지키고 429·503과 DNS 실패에는 대기 후 재시도한다(요청당 최대 3회 시도).
+
+    429 대기 예산·DNS 대기 예산이 소진되거나 수집기 시간 예산을 넘기면 바로 실패시킨다.
+    """
+    for default_delay in (*GOOGLE_BACKOFF_SECONDS, None):
+        # 예산을 넘긴 뒤에는 차례를 기다리지 않는다. 대기(429 포함)가 길 수 있어 기다린 뒤에도 다시 확인한다.
+        if not TIME_BUDGET.exceeded():
+            GOOGLE_THROTTLE.wait_turn()
+        if TIME_BUDGET.exceeded():
+            raise TimeoutError("수집 시간 예산 초과")
+        try:
+            return urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            if error.code not in GOOGLE_RETRY_STATUSES or default_delay is None:
+                raise
+            if not GOOGLE_THROTTLE.backoff(retry_delay(error.headers.get("Retry-After"), default_delay)):
+                raise
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, socket.gaierror) or default_delay is None:
+                raise
+            if not NETWORK.wait(urllib.parse.urlsplit(request.full_url).hostname):
+                raise
 
 
 # ---------- 순수 함수 ----------
@@ -335,6 +468,29 @@ def classify_title_relevance(title: str) -> dict:
     }
 
 
+def keep_source_only_candidate(title: str, relevance: dict) -> bool:
+    """매체 검색(site:)으로만 잡힌 기사는 제목에 인천 지역명이나 교육 신호가 있을 때만 후보 풀에 넣는다.
+
+    지역명·교육 주체어·학교명 형태가 하나도 없는 제목만 뺀다. 2026-11-24~12-03 중 6일 실측:
+    매체 검색 전용 후보가 하루 953~1,336건(풀의 약 70%)에서 398~619건으로 줄고, 같은 6일의
+    선정 기사 중 풀에서 빠지는 기사는 0건이었다.
+    """
+    return (relevance["status"] == "likely_relevant" or bool(relevance["subject_hits"])
+            or bool(relevance["location_hits"]) or bool(SCHOOL_LINK_RE.search(title)))
+
+
+def should_resolve(article: dict) -> bool:
+    """선정 가능성이 있는 후보만 원문 URL을 미리 복원한다.
+
+    기관 검색(Q1~Q5)에 잡힌 기사, 제목 판정이 관련인 기사, 지역 검색(Q6·Q7)의 검토 필요 기사가 대상이다.
+    그 밖의 후보가 선정되면 모델이 확인한 원문 URL을 승격기가 매체 도메인·제목으로 대조한다.
+    """
+    labels = {tag.split(":", 1)[0] for tag in article["queries"]}
+    if labels & CORE_QUERY_LABELS or article["relevance_hint"] == "likely_relevant":
+        return True
+    return article["relevance_hint"] == "needs_review" and labels != {"SOURCE"}
+
+
 def gnews_range_operator(start: datetime, end: datetime) -> str:
     """점검 창을 정밀 타격하는 after:/before: 연산자.
 
@@ -407,7 +563,7 @@ def fetch_rss(query: str, when: str):
     q = urllib.parse.quote(f"{query} {when}")
     url = f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"
     req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with google_urlopen(req, timeout=30) as resp:
         root = ET.fromstring(resp.read())
     if query.startswith("site:") and (root.tag != "rss" or root.find("channel") is None):
         raise ValueError("매체 검색 응답에서 RSS 채널을 찾지 못했습니다.")
@@ -431,7 +587,7 @@ def resolve_original_url(google_link: str):
         return None
     article_id = m.group(1)
     req = urllib.request.Request(google_link, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=RESOLVE_TIMEOUT_SECONDS) as resp:
+    with google_urlopen(req, timeout=RESOLVE_TIMEOUT_SECONDS) as resp:
         body = resp.read().decode("utf-8", errors="replace")
     sig = re.search(r'data-n-a-sg="([^"]+)"', body)
     ts = re.search(r'data-n-a-ts="([^"]+)"', body)
@@ -450,7 +606,7 @@ def resolve_original_url(google_link: str):
         data=data,
         headers={**HEADERS, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
     )
-    with urllib.request.urlopen(req, timeout=RESOLVE_TIMEOUT_SECONDS) as resp:
+    with google_urlopen(req, timeout=RESOLVE_TIMEOUT_SECONDS) as resp:
         text = resp.read().decode("utf-8", errors="replace")
     for line in text.splitlines():
         if '"Fbv4je"' not in line:
@@ -484,8 +640,12 @@ def resolve_article_urls(articles, max_workers=RESOLVE_MAX_WORKERS):
 
     def resolve_one(article):
         for attempt in (1, 2):
+            if GOOGLE_THROTTLE.blocked or TIME_BUDGET.exceeded():
+                return None  # 요청 제한이 풀리지 않거나 시간 예산을 넘기면 남은 복원 요청을 보내지 않는다
             try:
                 return resolve_original_url(article["google_url"])
+            except urllib.error.HTTPError:
+                return None  # 429·503 재시도는 google_urlopen이 이미 수행했다
             except Exception:
                 if attempt == 2:
                     return None
@@ -513,7 +673,7 @@ def resolve_article_urls(articles, max_workers=RESOLVE_MAX_WORKERS):
 
 
 def merge_rss_items(items, seen_ids, query_tag, window_start, window_end, domain=None):
-    added = matched = unclassifiable = other_domains = 0
+    added = matched = unclassifiable = other_domains = title_filtered = 0
     for item in items:
         try:
             pub = parsedate_to_datetime(item["pubdate"])
@@ -552,6 +712,9 @@ def merge_rss_items(items, seen_ids, query_tag, window_start, window_end, domain
                 seen_ids[gid]["queries"].append(query_tag)
             continue
         relevance = classify_title_relevance(title)
+        if domain and not keep_source_only_candidate(title, relevance):
+            title_filtered += 1  # 매체 점검 건수(matched)에는 세고 후보 풀에만 넣지 않는다
+            continue
         seen_ids[gid] = {
             "title": title,
             "publisher": item.get("source_name") or "",
@@ -571,7 +734,7 @@ def merge_rss_items(items, seen_ids, query_tag, window_start, window_end, domain
             "negative_context_hits": relevance["negative_hits"],
         }
         added += 1
-    return added, matched, unclassifiable, other_domains
+    return added, matched, unclassifiable, other_domains, title_filtered
 
 
 def check_source_domains(domains, range_op, window_start, window_end, seen_ids):
@@ -592,11 +755,12 @@ def check_source_domains(domains, range_op, window_start, window_end, seen_ids):
             except Exception as error:
                 entry["error"] = f"{type(error).__name__}: {error}"
             else:
-                _, matched, unknown, other = merge_rss_items(
+                _, matched, unknown, other, filtered = merge_rss_items(
                     items, seen_ids, f"SOURCE:{query}", window_start, window_end, domain
                 )
                 entry.update(fetched_count=len(items), matched_count=matched,
-                             unclassifiable_count=unknown, other_domain_count=other)
+                             unclassifiable_count=unknown, other_domain_count=other,
+                             title_filtered_count=filtered)
                 reasons = []
                 if len(items) >= 100:
                     reasons.append("100건 상한 도달")
@@ -633,7 +797,7 @@ def collect_with_sources(window_start, window_end, resolve, domains):
             print(f"[수집 실패] {label} '{query}': {e}", file=sys.stderr)
             continue
         capped = len(items) >= 100
-        kept, _, _, _ = merge_rss_items(items, seen_ids, f"{label}:{query}", window_start, window_end)
+        kept, *_ = merge_rss_items(items, seen_ids, f"{label}:{query}", window_start, window_end)
         cap_note = " (⚠️ 100건 상한 도달 — 창 초반 기사 누락 가능)" if capped else ""
         print(f"[{label}] '{query}' → 창 내 신규 {kept}건{cap_note}")
         if capped:
@@ -645,9 +809,12 @@ def collect_with_sources(window_start, window_end, resolve, domains):
     articles = list(seen_ids.values())
 
     if resolve:
-        print(f"\n원문 URL 복원 중... ({len(articles)}건)")
-        resolved = resolve_article_urls(articles)
-        print(f"복원 완료: {resolved}/{len(articles)}")
+        targets = [article for article in articles if should_resolve(article)]
+        print(f"\n원문 URL 복원 중... ({len(targets)}건, 복원 생략 {len(articles) - len(targets)}건)")
+        resolved = resolve_article_urls(targets)
+        print(f"복원 완료: {resolved}/{len(targets)}")
+        if GOOGLE_THROTTLE.blocked:
+            print("[요청 제한] Google 429가 대기 후에도 이어져 남은 원문 URL 복원을 중단했습니다.", file=sys.stderr)
 
     # 서로 다른 Google ID라도 복원된 원문 URL이 같으면 검색 경로를 합친다.
     known_urls = {}
@@ -670,6 +837,8 @@ def collect_with_sources(window_start, window_end, resolve, domains):
         if cid and csec:
             added = 0
             for label, query in supplement_queries:
+                if TIME_BUDGET.exceeded():
+                    break
                 query_tag = f"{label}:{query}"
                 try:
                     items = fetch_naver_window(query, cid, csec, window_start)
@@ -762,12 +931,15 @@ def main():
     parser.add_argument("--out-dir", default=".", help="저장 폴더")
     parser.add_argument("--coverage-roster", type=Path, help="검색할 매체 목록 Markdown 파일")
     parser.add_argument("--no-resolve", action="store_true", help="원문 URL 복원 생략")
+    parser.add_argument("--time-budget", type=float, help="수집 전체 시간 예산(초). 넘기면 남은 요청을 생략하고 저장")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     if args.self_test:
         self_test()
         return
+    if args.time_budget:
+        TIME_BUDGET.start(args.time_budget)
 
     try:
         window_start, window_end = collection_window(args.date, args.start, args.end)
@@ -792,11 +964,23 @@ def main():
     else:
         articles, failures = collect(window_start, window_end, resolve=not args.no_resolve)
 
+    # 대기 뒤 재시도가 성공하면 오류 줄이 남지 않으므로, 실행이 느려진 이유를 로그에서 알 수 있게 합계를 적는다.
+    for label, used in (("HTTP 429·503 대기", GOOGLE_BACKOFF_BUDGET_SECONDS - GOOGLE_THROTTLE.budget),
+                        ("DNS 복구 대기", NETWORK_WAIT_BUDGET_SECONDS - NETWORK.budget)):
+        if used > 0:
+            print(f"[대기] {label} 합계 {used:g}초", file=sys.stderr)
+    if TIME_BUDGET.skipped:
+        print(f"[시간 예산] 수집 시간 예산({args.time_budget:g}초)을 넘겨 남은 요청을 생략했습니다.", file=sys.stderr)
+    # 다시 수집해도 나아질 것이 없는 풀인지. 러너는 같은 점검 창의 재실행에서 complete인 풀만 다시 쓴다.
+    complete = (not GOOGLE_THROTTLE.blocked and not TIME_BUDGET.skipped
+                and all(failure["error"] == "100건 상한 도달" for failure in failures)
+                and "failed" not in source_audit.get("source_checks", {}).values())
     out = {
         "window_start": f"{window_start:%Y-%m-%d %H:%M}",
         "window_end": f"{window_end:%Y-%m-%d %H:%M}",
         "collected_at": f"{datetime.now(KST):%Y-%m-%d %H:%M}",
         "engine": "google-news-rss",
+        "complete": complete,
         "article_count": len(articles),
         "failures": failures,
         "articles": articles,

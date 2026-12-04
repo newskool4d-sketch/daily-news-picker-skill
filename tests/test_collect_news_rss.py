@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
+import http.client
 import importlib.util
+import io
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -213,6 +218,149 @@ class OriginalUrlResolutionTest(unittest.TestCase):
             [article["original_url"] for article in articles],
         )
         self.assertTrue(all(article["url_status"] == "복원" for article in articles))
+
+    def test_only_candidates_likely_to_be_selected_are_resolved_up_front(self):
+        def candidate(hint, *queries):
+            return {"relevance_hint": hint, "queries": list(queries)}
+
+        source = "SOURCE:site:press.example 인천교육청"
+        for expected, article in [
+            (True, candidate("likely_irrelevant", "Q1:인천교육청")),       # 기관 검색에 잡히면 제목 판정과 무관
+            (True, candidate("needs_review", "Q5:인천 교육연수원", source)),
+            (True, candidate("likely_relevant", source)),
+            (True, candidate("likely_relevant", "Q6:남동구 학교")),
+            (True, candidate("needs_review", "Q7:송도 학생")),
+            (False, candidate("likely_irrelevant", "Q6:남동구 학교")),
+            (False, candidate("needs_review", source)),
+            (False, candidate("likely_irrelevant", source)),
+        ]:
+            with self.subTest(article=article):
+                self.assertEqual(expected, NEWS.should_resolve(article))
+
+
+class GoogleRequestLimitTest(unittest.TestCase):
+    """2026-12-04 실측(요청 폭주 → HTTP 429 → 복원 0건)의 재발 방지."""
+
+    def setUp(self):
+        throttle = mock.patch.object(NEWS, "GOOGLE_THROTTLE", NEWS.GoogleThrottle(0, 10))
+        self.throttle = throttle.start()
+        self.addCleanup(throttle.stop)
+        sleep = mock.patch.object(NEWS.time, "sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def waits(self):
+        """재시도 전 대기(초). 대기는 monotonic 시계 기준으로 계산되므로 반올림해 비교한다."""
+        return [round(call.args[0]) for call in self.sleep.call_args_list]
+
+    @staticmethod
+    def too_many_requests(retry_after=None):
+        headers = http.client.HTTPMessage()
+        if retry_after is not None:
+            headers["Retry-After"] = retry_after
+        return urllib.error.HTTPError("https://news.google.com/rss", 429, "Too Many Requests", headers, None)
+
+    def test_429_waits_for_retry_after_and_then_succeeds(self):
+        responses = [self.too_many_requests("3"), io.BytesIO(b"ok")]
+        with mock.patch.object(NEWS.urllib.request, "urlopen", side_effect=responses) as urlopen:
+            with NEWS.google_urlopen("request", timeout=5) as response:
+                self.assertEqual(b"ok", response.read())
+        self.assertEqual(2, urlopen.call_count)
+        self.assertEqual([3], self.waits())
+        self.assertEqual(7, self.throttle.budget)
+        self.assertFalse(self.throttle.blocked)
+
+    def test_exhausted_budget_or_long_retry_after_fails_fast_and_stops_resolution(self):
+        for budget, retry_after in ((1, None), (100, "3600")):
+            with self.subTest(budget=budget, retry_after=retry_after):
+                self.throttle.budget, self.throttle.blocked = budget, False
+                self.sleep.reset_mock()
+                with mock.patch.object(NEWS.urllib.request, "urlopen",
+                                       side_effect=self.too_many_requests(retry_after)) as urlopen:
+                    with self.assertRaises(urllib.error.HTTPError):
+                        NEWS.google_urlopen("request", timeout=5)
+                self.assertEqual(1, urlopen.call_count)
+                self.sleep.assert_not_called()
+                self.assertTrue(self.throttle.blocked)
+                articles = [{"google_url": "https://news.google.com/articles/1", "url_status": "미복원"}]
+                with mock.patch.object(NEWS, "resolve_original_url") as resolve:
+                    self.assertEqual(0, NEWS.resolve_article_urls(articles))
+                resolve.assert_not_called()
+
+    def test_repeated_429_gives_up_after_three_attempts(self):
+        with mock.patch.object(NEWS.urllib.request, "urlopen",
+                               side_effect=[self.too_many_requests() for _ in range(3)]) as urlopen:
+            with self.assertRaises(urllib.error.HTTPError):
+                NEWS.google_urlopen("request", timeout=5)
+        self.assertEqual(3, urlopen.call_count)
+        self.assertEqual([2, 5], self.waits())
+        self.assertEqual(3, self.throttle.budget)
+
+    def test_other_http_errors_are_not_retried(self):
+        error = urllib.error.HTTPError("https://news.google.com/rss", 404, "Not Found", http.client.HTTPMessage(), None)
+        with mock.patch.object(NEWS.urllib.request, "urlopen", side_effect=error) as urlopen:
+            with self.assertRaises(urllib.error.HTTPError):
+                NEWS.google_urlopen("request", timeout=5)
+        self.assertEqual(1, urlopen.call_count)
+        self.sleep.assert_not_called()
+
+
+class TimeBudgetAndNetworkWaitTest(unittest.TestCase):
+    """러너의 강제 종료(결과 전부 폐기)와 시작 직후 DNS 실패(2026-10~11 실측 7일)의 재발 방지."""
+
+    REQUEST = urllib.request.Request("https://news.google.com/rss")
+    DNS_FAILURE = urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
+
+    def setUp(self):
+        for name, value in (("GOOGLE_THROTTLE", NEWS.GoogleThrottle(0, 10)), ("TIME_BUDGET", NEWS.TimeBudget()),
+                            ("NETWORK", NEWS.NetworkGate(10))):
+            patcher = mock.patch.object(NEWS, name, value)
+            setattr(self, name.lower(), patcher.start())
+            self.addCleanup(patcher.stop)
+        sleep = mock.patch.object(NEWS.time, "sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def test_requests_after_the_time_budget_are_skipped_and_recorded(self):
+        self.assertFalse(self.time_budget.exceeded())  # 예산을 지정하지 않으면 제한 없음
+        self.time_budget.start(-1)
+        articles = [{"google_url": "https://news.google.com/articles/1", "url_status": "미복원"}]
+        with mock.patch.object(NEWS.urllib.request, "urlopen") as urlopen:
+            with self.assertRaises(TimeoutError):
+                NEWS.google_urlopen(self.REQUEST, timeout=5)
+            self.assertEqual(0, NEWS.resolve_article_urls(articles))
+        urlopen.assert_not_called()
+        self.assertTrue(self.time_budget.skipped)
+
+    def test_dns_failure_waits_for_the_network_and_retries(self):
+        lookups = [OSError("offline"), OSError("offline"), [("resolved",)]]
+        with (mock.patch.object(NEWS.urllib.request, "urlopen", side_effect=[self.DNS_FAILURE, io.BytesIO(b"ok")]) as urlopen,
+              mock.patch.object(NEWS.socket, "getaddrinfo", side_effect=lookups) as lookup):
+            with NEWS.google_urlopen(self.REQUEST, timeout=5) as response:
+                self.assertEqual(b"ok", response.read())
+        self.assertEqual(2, urlopen.call_count)
+        self.assertEqual([mock.call("news.google.com", 443)] * 3, lookup.call_args_list)
+        self.assertEqual([mock.call(5), mock.call(5)], self.sleep.call_args_list)
+        self.assertEqual(0, self.network.budget)
+
+    def test_network_that_stays_down_fails_once_the_wait_budget_is_spent(self):
+        with (mock.patch.object(NEWS.urllib.request, "urlopen", side_effect=self.DNS_FAILURE) as urlopen,
+              mock.patch.object(NEWS.socket, "getaddrinfo", side_effect=OSError("offline"))):
+            for expected_waits in (2, 0):  # 두 번째 요청부터는 기다리지 않는다
+                self.sleep.reset_mock()
+                with self.assertRaises(urllib.error.URLError):
+                    NEWS.google_urlopen(self.REQUEST, timeout=5)
+                self.assertEqual(expected_waits, self.sleep.call_count)
+        self.assertEqual(2, urlopen.call_count)
+
+    def test_other_connection_errors_are_not_retried(self):
+        refused = urllib.error.URLError(ConnectionRefusedError("refused"))
+        with (mock.patch.object(NEWS.urllib.request, "urlopen", side_effect=refused) as urlopen,
+              mock.patch.object(NEWS.socket, "getaddrinfo") as lookup):
+            with self.assertRaises(urllib.error.URLError):
+                NEWS.google_urlopen(self.REQUEST, timeout=5)
+        self.assertEqual(1, urlopen.call_count)
+        lookup.assert_not_called()
 
 
 if __name__ == "__main__":

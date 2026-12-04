@@ -63,6 +63,22 @@ def canonical_url(value: str) -> str:
     )
 
 
+def _bare_host(host: object) -> str:
+    return re.sub(r"^(?:www|m)\.", "", str(host or "").strip().lower())
+
+
+def url_key(value: str) -> str:
+    """대조용 키. http/https와 www.·m. 접두만 다른 주소는 같은 기사로 본다.
+
+    2026-12-04 실측: 수집 풀은 http, 보고서는 https로 적힌 기사 1건 때문에 승격 전체가 중단됐다.
+    """
+    url = canonical_url(value)
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    return urlunsplit(("https", _bare_host(parts.netloc), parts.path, parts.query, parts.fragment))
+
+
 def _read_json(path: Path) -> dict:
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict) or not isinstance(payload.get("articles"), list):
@@ -142,7 +158,8 @@ def prepare_article_blocks(markdown: str) -> tuple[str, list[tuple[str, str]]]:
 
 def drop_articles(markdown: str, articles: list[tuple[str, str]], urls: set[str]) -> tuple[str, list[tuple[str, str]]]:
     """검증 표식이 없는 주요 기사(제목 줄+URL 줄)를 공개 보고서와 organizer 입력에서 뺀다."""
-    drop = {(title, url) for title, url in articles if canonical_url(url) in urls}
+    keys = {url_key(url) for url in urls}
+    drop = {(title, url) for title, url in articles if url_key(url) in keys}
     lines = markdown.splitlines()
     kept, i = [], 0
     while i < len(lines):
@@ -292,8 +309,7 @@ def _verification_entry(entry: object) -> tuple[str, str] | None:
 
 
 def _match_key(domain: object, title: object) -> tuple[str, str]:
-    host = str(domain or "").strip().lower().removeprefix("www.")
-    return host, "".join(ch for ch in str(title or "").lower() if ch.isalnum())
+    return _bare_host(domain), "".join(ch for ch in str(title or "").lower() if ch.isalnum())
 
 
 def match_unrestored(payload: dict, articles: list[tuple[str, str]]) -> list[str]:
@@ -307,48 +323,57 @@ def match_unrestored(payload: dict, articles: list[tuple[str, str]]) -> list[str
         if not isinstance(article, dict):
             continue
         if article.get("original_url"):
-            known.add(canonical_url(article["original_url"]))
+            known.add(url_key(article["original_url"]))
         else:
             key = _match_key(article.get("publisher_domain"), article.get("title"))
             if all(key):
                 unrestored.setdefault(key, []).append(article)
     matched = []
     for line, url in articles:
-        target = canonical_url(url)
+        target = url_key(url)
         title = re.fullmatch(r"■[ \t]+(.*)[ \t]+-[ \t]+\S.*", line)
         if target in known or not title:
             continue
         for article in unrestored.pop(_match_key(urlsplit(url).hostname, title[1]), []):
             article["original_url"] = url
             article["url_status"] = "보고서 대조"
-            if target not in matched:
-                matched.append(target)
+            if canonical_url(url) not in matched:
+                matched.append(canonical_url(url))
         known.add(target)
     return matched
 
 
-def promote(payload: dict, manifest: list, selected_urls: set[str]) -> tuple[dict, dict]:
-    """선정된 수집 후보와 검증 표식을 양방향 대조한 뒤에만 공개 승인한다."""
+def promote(payload: dict, manifest: list, selected: dict[str, str]) -> tuple[dict, dict]:
+    """선정된 수집 후보와 검증 표식을 양방향 대조한 뒤에만 공개 승인한다.
+
+    selected는 주요 언론보도 기사의 대조용 키(url_key) → 보고서에 적힌 URL이다.
+    """
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     candidates = {}
     for article in payload["articles"]:
         if not isinstance(article, dict):
             raise ValueError("수집 기사 항목은 JSON 객체여야 합니다.")
-        url = canonical_url(
+        url = url_key(
             article.get("original_url") or article.get("google_url") or article.get("url")
         )
         if url:
             candidates.setdefault(url, []).append(article)
 
-    expected = candidates.keys() & selected_urls
+    expected = candidates.keys() & selected.keys()
     verified = {}
+    ignored = []
     for manifest_index, entry in enumerate(manifest):
         parsed = _verification_entry(entry)
         if parsed is None:
             raise ValueError(f"검증 표식 {manifest_index + 1}번의 URL·확인 상태·본문 근거를 점검하세요.")
-        url, basis = parsed
+        marked_url, basis = parsed
+        url = url_key(marked_url)
         if url not in expected:
-            raise ValueError(f"검증 표식에 주요 언론보도로 선정되지 않은 후보 또는 수집 풀 밖의 URL이 있습니다: {url}")
+            # 표식 1건 때문에 보고서 전체를 멈추지 않는다(2026-12-04 실측: 25건 중 1건으로 전체 FAILED).
+            # 주요 목록에 없는 표식은 버리고, 모델이 직접 찾은 풀 밖 기사는 표식 없는 풀 밖 기사와
+            # 같이 보고서에 남긴다. 어느 쪽도 수집 후보를 공개 승격하지 않으며 감사 기록에 남는다.
+            ignored.append({"url": marked_url, "reason": "out_of_pool" if url in selected else "not_selected"})
+            continue
         if url in verified:
             raise ValueError(f"검증 표식 URL 중복: {url}")
         if (basis == "본문에서 확인한 구체적 기관·학교·영향 관계"
@@ -374,9 +399,9 @@ def promote(payload: dict, manifest: list, selected_urls: set[str]) -> tuple[dic
         "marker_present": True,
         "candidate_count": len(payload["articles"]),
         "promoted_count": len(verified),
-        "promoted_urls": sorted(verified),
-        "unverified_dropped_urls": sorted(missing),
-        "ignored": [],
+        "promoted_urls": sorted(selected[url] for url in verified),
+        "unverified_dropped_urls": sorted(selected[url] for url in missing),
+        "ignored": ignored,
         "generated_at": now,
     }
     return payload, summary
@@ -417,10 +442,14 @@ def main(argv: list[str] | None = None) -> int:
         markdown, articles = prepare_article_blocks(markdown)
         day = report_date(markdown)
         title_matched = match_unrestored(payload, articles)
-        promoted, summary = promote(payload, manifest, {canonical_url(url) for _, url in articles})
+        selected = {}
+        for _, url in articles:
+            selected.setdefault(url_key(url), canonical_url(url))
+        promoted, summary = promote(payload, manifest, selected)
         summary["title_matched_urls"] = sorted(title_matched)
         if summary["unverified_dropped_urls"]:
             markdown, articles = drop_articles(markdown, articles, set(summary["unverified_dropped_urls"]))
+        summary["selected_count"] = len(articles)
         audit = {"manifest": manifest, "summary": summary}
         summary["coverage_complete"] = None
         summary["report_incomplete"] = bool(re.search(r"^(?:[-*] )?수집 미완료[ \t]*(?:$|[:(])", markdown, re.MULTILINE))
