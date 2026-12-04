@@ -291,6 +291,42 @@ def _verification_entry(entry: object) -> tuple[str, str] | None:
     return url, basis.strip()
 
 
+def _match_key(domain: object, title: object) -> tuple[str, str]:
+    host = str(domain or "").strip().lower().removeprefix("www.")
+    return host, "".join(ch for ch in str(title or "").lower() if ch.isalnum())
+
+
+def match_unrestored(payload: dict, articles: list[tuple[str, str]]) -> list[str]:
+    """원문 URL 미복원 후보를 보고서의 원문 URL과 매체 도메인·제목으로 대조해 채운다.
+
+    구글 뉴스 주소 복원이 실패(2026-12-04 실측: HTTP 429로 0/1500)하면 모델이 직접 확인한
+    원문 URL이 수집 풀에 없어 승격 전체가 중단된다. 도메인과 정규화 제목이 모두 같을 때만 인정한다.
+    """
+    known, unrestored = set(), {}
+    for article in payload["articles"]:
+        if not isinstance(article, dict):
+            continue
+        if article.get("original_url"):
+            known.add(canonical_url(article["original_url"]))
+        else:
+            key = _match_key(article.get("publisher_domain"), article.get("title"))
+            if all(key):
+                unrestored.setdefault(key, []).append(article)
+    matched = []
+    for line, url in articles:
+        target = canonical_url(url)
+        title = re.fullmatch(r"■[ \t]+(.*)[ \t]+-[ \t]+\S.*", line)
+        if target in known or not title:
+            continue
+        for article in unrestored.pop(_match_key(urlsplit(url).hostname, title[1]), []):
+            article["original_url"] = url
+            article["url_status"] = "보고서 대조"
+            if target not in matched:
+                matched.append(target)
+        known.add(target)
+    return matched
+
+
 def promote(payload: dict, manifest: list, selected_urls: set[str]) -> tuple[dict, dict]:
     """선정된 수집 후보와 검증 표식을 양방향 대조한 뒤에만 공개 승인한다."""
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -380,7 +416,9 @@ def main(argv: list[str] | None = None) -> int:
         markdown, manifest, checks = report_footer(raw)
         markdown, articles = prepare_article_blocks(markdown)
         day = report_date(markdown)
+        title_matched = match_unrestored(payload, articles)
         promoted, summary = promote(payload, manifest, {canonical_url(url) for _, url in articles})
+        summary["title_matched_urls"] = sorted(title_matched)
         if summary["unverified_dropped_urls"]:
             markdown, articles = drop_articles(markdown, articles, set(summary["unverified_dropped_urls"]))
         audit = {"manifest": manifest, "summary": summary}

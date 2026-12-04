@@ -134,6 +134,34 @@ class PromoteVerifiedCandidatesTest(unittest.TestCase):
             self.assertNotIn(SELECTED, text)
             self.assertIn(EXTERNAL, text)
 
+    def test_unrestored_candidate_matches_report_url_by_domain_and_title(self):
+        # 2026-12-04 실측: 구글 뉴스 주소 복원 실패(429) 후보를 모델이 원문 URL로 적어 전체가 중단됐다.
+        real = "https://www.press.example/news/articleView.html?idxno=1"
+        google = "https://news.google.com/rss/articles/CBMiABC"
+        self.payload["articles"].append({
+            "title": "교육청 지침에 교사들 “업무 부담만 가중”", "publisher_domain": "www.press.example",
+            "google_url": google, "original_url": "", "url_status": "미복원"})
+        self.raw.write_text(json.dumps(self.payload, ensure_ascii=False), encoding="utf-8")
+        body = f'■ 교육청 지침에 교사들 "업무 부담만 가중" - 매체\n{real}'
+        self.assertEqual(self.invoke(report(body, marker(VERIFIED, [evidence(real)]))), (0, ""))
+        matched = self.json_at(self.output)["articles"][2]
+        self.assertEqual(matched["original_url"], real)
+        self.assertEqual(matched["url_status"], "보고서 대조")
+        self.assertEqual(matched["google_url"], google)
+        self.assertTrue(matched["publication_eligible"])
+        self.assertEqual(self.json_at(self.audit)["summary"]["title_matched_urls"], [real])
+
+    def test_unrestored_candidate_requires_same_domain_and_title(self):
+        real = "https://www.press.example/news/articleView.html?idxno=1"
+        for domain, title in [("www.other.example", "교육청 지침 기사"), ("www.press.example", "다른 제목 기사")]:
+            with self.subTest(domain=domain, title=title):
+                payload = {"articles": [*self.payload["articles"], {
+                    "title": title, "publisher_domain": domain,
+                    "google_url": "https://news.google.com/rss/articles/CBMiABC", "original_url": ""}]}
+                self.raw.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                body = f"■ 교육청 지침 기사 - 매체\n{real}"
+                self.assert_failure(report(body, marker(VERIFIED, [evidence(real)])))
+
     def test_text_between_markers_moves_above_markers(self):
         source = report(self.main_article, marker(CHECKS, {}) + "\n## 검증 메모\n\n- 메모 내용\n\n"
                         + marker(VERIFIED, [evidence()]))
