@@ -605,7 +605,9 @@ def check_source_domains(domains, range_op, window_start, window_end, seen_ids):
                 if other and not matched:
                     reasons.append("기간 안 타 매체 결과만 반환됨")
                 entry["error"] = ", ".join(reasons) or None
-            if entry["error"]:
+            # 상한 도달만 있는 검색은 완료된 검색이다(승격기 _collector_check와 같은 기준).
+            # failed로 적으면 모델이 "수집 미완료"를 써 공개가 막힌다(2026-12-04 실측).
+            if entry["error"] and entry["error"] != "100건 상한 도달":
                 statuses[domain] = "failed"
             else:
                 statuses[domain] = "checked_found" if entry["matched_count"] else "checked_empty"

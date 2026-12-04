@@ -185,9 +185,13 @@ class SourceDomainCollectionTests(unittest.TestCase):
         self.assertEqual("checked_found", checks["incheonin.com"])
         self.assertEqual("checked_empty", checks["incheontoday.com"])
         self.assertEqual("checked_empty", checks["news.kbs.co.kr"])
-        for domain in ("incheonilbo.com", "kyeongin.com", "kyeonggi.com", "kihoilbo.co.kr"):
+        for domain in ("incheonilbo.com", "kyeonggi.com", "kihoilbo.co.kr"):
             self.assertEqual("failed", checks[domain])
             self.assertTrue(result["source_check_evidence"][domain]["error"])
+        # 2026-12-04 실측: 상한 도달을 failed로 적어 모델이 "수집 미완료"를 쓰고 공개가 막혔다.
+        # 승격기(_collector_check)와 같은 기준으로 완료된 검색으로 기록하고, 상한 사실은 근거에 남긴다.
+        self.assertEqual("checked_found", checks["kyeongin.com"])
+        self.assertEqual("100건 상한 도달", result["source_check_evidence"]["kyeongin.com"]["error"])
         found = result["source_check_evidence"]["incheonin.com"]
         self.assertEqual("google-news-rss", found["engine"])
         self.assertEqual("site:incheonin.com 인천교육청", found["query"])
